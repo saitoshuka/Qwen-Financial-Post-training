@@ -46,6 +46,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=None, help="Override config max_steps for smoke runs.")
     parser.add_argument("--train-limit", type=int, default=None)
     parser.add_argument("--val-limit", type=int, default=None)
+    parser.add_argument("--grad-accum", type=int, default=None, help="Override gradient_accumulation_steps.")
+    parser.add_argument("--output-dir", default=None, help="Override training.output_dir.")
     return parser.parse_args()
 
 
@@ -177,14 +179,16 @@ def main() -> None:
     if args.max_steps is not None:
         max_steps = args.max_steps
 
-    output_dir = get_nested(config, "training.output_dir")
+    output_dir = args.output_dir or get_nested(config, "training.output_dir")
     report_to, run_name = configure_reporting(config)
     training_args = make_training_arguments(
         output_dir=output_dir,
         seed=seed,
         per_device_train_batch_size=int(get_nested(config, "training.per_device_train_batch_size", 1)),
         per_device_eval_batch_size=int(get_nested(config, "training.per_device_eval_batch_size", 1)),
-        gradient_accumulation_steps=int(get_nested(config, "training.gradient_accumulation_steps", 16)),
+        gradient_accumulation_steps=int(
+            args.grad_accum or get_nested(config, "training.gradient_accumulation_steps", 16)
+        ),
         learning_rate=float(get_nested(config, "training.learning_rate", 2e-4)),
         num_train_epochs=float(get_nested(config, "training.num_train_epochs", 3)),
         max_steps=max_steps,
@@ -211,12 +215,12 @@ def main() -> None:
         data_collator=CompletionCollator(tokenizer),
     )
     trainer.train()
-    trainer.save_model(output_dir)
-    tokenizer.save_pretrained(output_dir)
-
-    metadata_path = Path(output_dir) / "base_model.txt"
-    metadata_path.write_text(used_model + "\n", encoding="utf-8")
-    print(f"Saved LoRA adapter to {output_dir}")
+    if trainer.is_world_process_zero():  # only one process writes when launched with torchrun
+        trainer.save_model(output_dir)
+        tokenizer.save_pretrained(output_dir)
+        metadata_path = Path(output_dir) / "base_model.txt"
+        metadata_path.write_text(used_model + "\n", encoding="utf-8")
+        print(f"Saved LoRA adapter to {output_dir}")
 
 
 if __name__ == "__main__":

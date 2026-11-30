@@ -45,6 +45,16 @@ def load_tokenizer(model_name: str, trust_remote_code: bool = True):
     return tokenizer
 
 
+def resolve_model_names(primary_name: str | None, fallback_name: str | None) -> tuple[str | None, str | None]:
+    """Let QWEN_FIN_MODEL point to a local directory or another hub id without editing configs."""
+    import os
+
+    override = os.environ.get("QWEN_FIN_MODEL")
+    if override:
+        return override, None
+    return primary_name, fallback_name
+
+
 def load_causal_lm_with_fallback(
     primary_name: str,
     fallback_name: str | None = None,
@@ -55,6 +65,7 @@ def load_causal_lm_with_fallback(
 ):
     from transformers import AutoModelForCausalLM
 
+    primary_name, fallback_name = resolve_model_names(primary_name, fallback_name)
     errors: list[str] = []
     for model_name in [primary_name, fallback_name]:
         if not model_name:

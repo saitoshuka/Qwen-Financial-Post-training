@@ -1,0 +1,45 @@
+# LoRA SFT starting from the Base (not instruction-tuned) checkpoint.
+# Written for a 32 GB GPU. With torchrun on N GPUs pass --grad-accum so that
+# per_device_train_batch_size * N * grad_accum stays near 16.
+model:
+  primary_name: Qwen/Qwen3-4B-Base
+  fallback_name: null
+  trust_remote_code: true
+  dtype: bf16
+
+data:
+  train_path: data/processed/finance_qa_train.jsonl
+  val_path: data/processed/finance_qa_val.jsonl
+  test_path: data/processed/finance_qa_test.jsonl
+
+training:
+  output_dir: outputs/qwen3-4b-base-sft
+  seed: 42
+  max_length: 2048
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  learning_rate: 0.0002
+  num_train_epochs: 2
+  max_steps: -1
+  warmup_ratio: 0.03
+  weight_decay: 0.0
+  logging_steps: 10
+  save_steps: 200
+  eval_steps: 200
+  save_total_limit: 2
+  report_to: none
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj

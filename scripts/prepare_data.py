@@ -21,6 +21,14 @@ SOURCE_REPOS = {
     "convfinqa": "FinGPT/fingpt-convfinqa",
 }
 
+# Official GitHub copies. They are tried first because they need no Hugging Face access.
+TATQA_RAW_URLS = {
+    "train": "https://raw.githubusercontent.com/NExTplusplus/TAT-QA/master/dataset_raw/tatqa_dataset_train.json",
+    "validation": "https://raw.githubusercontent.com/NExTplusplus/TAT-QA/master/dataset_raw/tatqa_dataset_dev.json",
+    "test": "https://raw.githubusercontent.com/NExTplusplus/TAT-QA/master/dataset_raw/tatqa_dataset_test_gold.json",
+}
+CONVFINQA_ZIP_URL = "https://github.com/czyssrs/ConvFinQA/raw/main/data.zip"
+
 FINQA_RAW_URLS = {
     "train": "https://raw.githubusercontent.com/czyssrs/FinQA/main/dataset/train.json",
     "validation": "https://raw.githubusercontent.com/czyssrs/FinQA/main/dataset/dev.json",
@@ -68,6 +76,33 @@ def load_finqa_raw() -> dict[str, list[dict[str, Any]]]:
     for split, url in FINQA_RAW_URLS.items():
         with urlopen(url, timeout=60) as response:
             loaded[split] = json.loads(response.read().decode("utf-8"))
+    return loaded
+
+
+def load_json_urls(urls: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
+    loaded = {}
+    for split, url in urls.items():
+        with urlopen(url, timeout=120) as response:
+            loaded[split] = json.loads(response.read().decode("utf-8"))
+    return loaded
+
+
+def load_convfinqa_raw() -> dict[str, list[dict[str, Any]]]:
+    """Per-turn files from the official release. The public dev set serves as the
+    test split because the official test answers are not released."""
+    import io
+    import zipfile
+
+    with urlopen(CONVFINQA_ZIP_URL, timeout=300) as response:
+        archive = zipfile.ZipFile(io.BytesIO(response.read()))
+    loaded: dict[str, list[dict[str, Any]]] = {}
+    for name in archive.namelist():
+        if name.endswith("train_turn.json"):
+            loaded["train"] = json.loads(archive.read(name).decode("utf-8"))
+        elif name.endswith("dev_turn.json"):
+            loaded["test"] = json.loads(archive.read(name).decode("utf-8"))
+    if "train" not in loaded or "test" not in loaded:
+        raise RuntimeError(f"Unexpected ConvFinQA archive layout: {archive.namelist()}")
     return loaded
 
 
@@ -183,9 +218,35 @@ def format_tatqa_row(row: dict[str, Any], split: str, index: int) -> list[dict[s
     return [item] if item else []
 
 
+def format_convfinqa_turn_row(row: dict[str, Any], split: str, index: int) -> list[dict[str, Any]]:
+    """One conversation turn from the official *_turn.json files."""
+    annotation = row["annotation"]
+    dialogue = [str(turn).strip() for turn in annotation.get("cur_dial", []) if str(turn).strip()]
+    if not dialogue:
+        return []
+    if len(dialogue) > 1:
+        history = "\n".join(f"- {turn}" for turn in dialogue[:-1])
+        question = f"Earlier questions in this conversation:\n{history}\n\nCurrent question: {dialogue[-1]}"
+    else:
+        question = dialogue[-1]
+    context = build_context(row.get("pre_text"), row.get("table"), row.get("post_text"))
+    item = normalize_record(
+        source="convfinqa",
+        split=split,
+        record_id=str(row.get("id") or index),
+        context=context,
+        question=question,
+        answer=annotation.get("exe_ans"),
+        derivation=annotation.get("cur_program"),
+    )
+    return [item] if item else []
+
+
 def format_convfinqa_row(row: dict[str, Any], split: str, index: int) -> list[dict[str, Any]]:
     qa = row.get("qa") if isinstance(row.get("qa"), dict) else {}
     annotation = row.get("annotation") if isinstance(row.get("annotation"), dict) else {}
+    if isinstance(annotation.get("cur_dial"), list):
+        return format_convfinqa_turn_row(row, split, index)
     raw_input = first_present(row, ["input", "context", "prompt", "instruction"])
     parsed_question = None
     parsed_context = raw_input
@@ -234,7 +295,14 @@ FORMATTERS = {
 
 def prepare_source(source: str) -> dict[str, list[dict[str, Any]]]:
     repo_id = SOURCE_REPOS[source]
-    dataset_dict = load_finqa_raw() if source == "finqa" else load_dataset_dict(repo_id)
+    if source == "finqa":
+        dataset_dict = load_finqa_raw()
+    else:
+        try:
+            dataset_dict = load_json_urls(TATQA_RAW_URLS) if source == "tatqa" else load_convfinqa_raw()
+        except Exception as exc:  # noqa: BLE001 - fall back to the Hugging Face copy
+            print(f"{source}: GitHub copy failed ({type(exc).__name__}: {exc}); trying {repo_id}")
+            dataset_dict = load_dataset_dict(repo_id)
     formatter = FORMATTERS[source]
     buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for split_name, dataset in dataset_dict.items():
@@ -282,6 +350,11 @@ def limit_items(items: list[dict[str, Any]], limit: int, seed: int) -> list[dict
     return sampled[:limit]
 
 
+def context_key(item: dict[str, Any]) -> str:
+    """Identify a financial report by the start of its normalised context."""
+    return " ".join(str(item.get("context", "")).lower().split())[:400]
+
+
 def has_numeric_answer(item: dict[str, Any]) -> bool:
     return any(char.isdigit() for char in str(item.get("answer", "")))
 
@@ -317,6 +390,16 @@ def main() -> None:
             combined[split].extend(limited)
             source_counts.update([f"{source}/{split}"] * len(limited))
 
+    # ConvFinQA is built on FinQA reports, so the same report can appear in the training
+    # split of one source and the test split of another. Drop those training rows.
+    held_out = {context_key(item) for split in ("val", "test") for item in combined[split]}
+    before = len(combined["train"])
+    combined["train"] = [item for item in combined["train"] if context_key(item) not in held_out]
+    dropped_overlap = before - len(combined["train"])
+    val_keys = {context_key(item) for item in combined["test"]}
+    combined["val"] = [item for item in combined["val"] if context_key(item) not in val_keys]
+    print(f"Removed {dropped_overlap} training rows whose report also appears in val/test")
+
     for split, items in combined.items():
         rng.shuffle(items)
         write_jsonl(output_dir / f"finance_qa_{split}.jsonl", items)
@@ -325,6 +408,9 @@ def main() -> None:
     with sample_path.open("w", encoding="utf-8") as handle:
         handle.write("# Prepared Data Sample\n\n")
         handle.write("## Counts\n\n")
+        handle.write(f"- training rows removed for report overlap with val/test: {dropped_overlap}\n")
+        for split_name in ["train", "val", "test"]:
+            handle.write(f"- final {split_name}: {len(combined[split_name])}\n")
         for key, value in sorted(source_counts.items()):
             handle.write(f"- {key}: {value}\n")
         if failures:

@@ -36,6 +36,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--output-dir", default="reports")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--max-prompt-tokens", type=int, default=3072)
+    parser.add_argument(
+        "--tag",
+        default=None,
+        help="Name used in report files and tables (defaults to --model-kind), e.g. sft or dpo.",
+    )
     parser.add_argument(
         "--enable-thinking",
         action="store_true",
@@ -44,24 +51,37 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def generate_answer(
+def generate_answers(
     tokenizer: Any,
     model: Any,
-    record: dict[str, Any],
+    records: list[dict[str, Any]],
     *,
     max_new_tokens: int,
     enable_thinking: bool,
-) -> str:
+    max_prompt_tokens: int,
+) -> list[str]:
+    """Greedy-decode one batch of prompts. Prompts are left-padded and truncated from the left."""
     import torch
 
-    messages = prompt_messages(record)
-    prompt = apply_chat_template(
-        tokenizer,
-        messages,
-        add_generation_prompt=True,
-        enable_thinking=enable_thinking,
-    )
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    prompts = [
+        apply_chat_template(
+            tokenizer,
+            prompt_messages(record),
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
+        )
+        for record in records
+    ]
+    tokenizer.padding_side = "left"
+    tokenizer.truncation_side = "left"
+    inputs = tokenizer(
+        prompts,
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=max_prompt_tokens,
+        add_special_tokens=False,
+    ).to(model.device)
     with torch.no_grad():
         output_ids = model.generate(
             **inputs,
@@ -69,11 +89,12 @@ def generate_answer(
             do_sample=False,
             temperature=None,
             top_p=None,
+            top_k=None,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
         )
-    generated = output_ids[0][inputs["input_ids"].shape[-1] :]
-    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+    generated = output_ids[:, inputs["input_ids"].shape[-1] :]
+    return [text.strip() for text in tokenizer.batch_decode(generated, skip_special_tokens=True)]
 
 
 def load_eval_model(args: argparse.Namespace, config: dict[str, Any]):
@@ -205,15 +226,21 @@ def main() -> None:
 
     tokenizer, model, used_model = load_eval_model(args, config)
     predictions = []
-    for index, record in enumerate(records, start=1):
-        print(f"[{index}/{len(records)}] {record['id']}")
-        prediction = generate_answer(
-            tokenizer,
-            model,
-            record,
-            max_new_tokens=args.max_new_tokens,
-            enable_thinking=args.enable_thinking,
+    outputs: list[str] = []
+    for start in range(0, len(records), args.batch_size):
+        batch = records[start : start + args.batch_size]
+        print(f"[{start + len(batch)}/{len(records)}]", flush=True)
+        outputs.extend(
+            generate_answers(
+                tokenizer,
+                model,
+                batch,
+                max_new_tokens=args.max_new_tokens,
+                enable_thinking=args.enable_thinking,
+                max_prompt_tokens=args.max_prompt_tokens,
+            )
         )
+    for record, prediction in zip(records, outputs):
         predicted_final = extract_final_answer(prediction)
         reference = record["answer"]
         item = {
@@ -230,10 +257,11 @@ def main() -> None:
         predictions.append(item)
 
     metrics = summarize(predictions)
-    write_reports(Path(args.output_dir), args.model_kind, used_model, predictions, metrics)
+    tag = args.tag or args.model_kind
+    write_reports(Path(args.output_dir), tag, used_model, predictions, metrics)
     overall = metrics["overall"]
     print(
-        f"{args.model_kind}: exact={overall['exact_rate']:.2%}, "
+        f"{tag}: exact={overall['exact_rate']:.2%}, "
         f"numeric={overall['numeric_rate']:.2%}, parsed={overall['parsed_rate']:.2%}"
     )
 
