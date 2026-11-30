@@ -85,6 +85,8 @@ def main() -> None:
     warmup_steps = int(get_nested(config, "grpo.warmup_steps", 10))
     logging_steps = int(get_nested(config, "grpo.logging_steps", 5))
     save_steps = int(get_nested(config, "grpo.save_steps", 50))
+    dynamic_sampling = bool(get_nested(config, "grpo.dynamic_sampling", False))
+    max_prompts_per_step = int(get_nested(config, "grpo.max_prompts_per_step", 4 * prompts_per_step))
     output_dir = Path(args.output_dir or get_nested(config, "grpo.output_dir"))
     adapter = args.adapter_path or get_nested(config, "grpo.sft_adapter_path")
 
@@ -126,77 +128,79 @@ def main() -> None:
     history: list[dict[str, Any]] = []
     window: dict[str, float] = {}
     cursor = 0
-    for step in range(1, steps + 1):
-        batch = [records[(cursor + i) % len(records)] for i in range(prompts_per_step)]
-        cursor += prompts_per_step
+    def sample_group(record: dict[str, Any]) -> dict[str, Any]:
+        """Sample group_size answers for one question and score them."""
+        prompt = apply_chat_template(
+            tokenizer, prompt_messages(record), add_generation_prompt=True, enable_thinking=False
+        )
+        inputs = tokenizer(
+            prompt, return_tensors="pt", truncation=True, max_length=max_prompt_tokens, add_special_tokens=False
+        ).to(device)
+        with torch.no_grad():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                num_return_sequences=group_size,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+            )
+        prompt_ids = inputs["input_ids"][0].tolist()
+        answers, rewards, correct, finals = [], [], [], set()
+        for row in output_ids[:, inputs["input_ids"].shape[-1] :].tolist():
+            answer_ids = []
+            for token in row:
+                answer_ids.append(token)
+                if token == eos_id:
+                    break
+            text = tokenizer.decode(answer_ids, skip_special_tokens=True).strip()
+            reward, ok = reward_of(text, record["answer"], format_reward)
+            answers.append(answer_ids)
+            rewards.append(reward)
+            correct.append(ok)
+            finals.add(extract_final_answer(text).strip().lower() if has_final_marker(text) else "<none>")
+        mean = sum(rewards) / len(rewards)
+        std = (sum((r - mean) ** 2 for r in rewards) / len(rewards)) ** 0.5
+        return {
+            "prompt_ids": prompt_ids, "answers": answers, "rewards": rewards, "correct": correct,
+            "distinct": len(finals), "mean": mean, "std": std,
+        }
 
-        # ---- 1) sample: one prompt at a time, so a long financial context with
-        # group_size copies never needs more than one prompt's KV cache
-        tokenizer.truncation_side = "left"
+    for step in range(1, steps + 1):
+        # ---- 1) sample, one question at a time (keeps one long context in the KV cache).
+        # With dynamic sampling, groups whose answers all get the same reward are skipped and
+        # further questions are drawn until prompts_per_step informative groups are collected.
         model.config.use_cache = True
         torch.cuda.empty_cache()
-        prompt_id_lists: list[list[int]] = []
-        completion_lists: list[list[list[int]]] = []
-        for record in batch:
-            prompt = apply_chat_template(
-                tokenizer, prompt_messages(record), add_generation_prompt=True, enable_thinking=False
-            )
-            inputs = tokenizer(
-                prompt,
-                return_tensors="pt",
-                truncation=True,
-                max_length=max_prompt_tokens,
-                add_special_tokens=False,
-            ).to(device)
-            with torch.no_grad():
-                output_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=True,
-                    temperature=temperature,
-                    top_p=top_p,
-                    num_return_sequences=group_size,
-                    pad_token_id=pad_id,
-                    eos_token_id=eos_id,
-                )
-            prompt_id_lists.append(inputs["input_ids"][0].tolist())
-            completion_lists.append(output_ids[:, inputs["input_ids"].shape[-1] :].tolist())
-            del output_ids, inputs
-        model.config.use_cache = False
-
-        # ---- 2) and 3) rewards and group-relative advantages
-        examples: list[tuple[list[int], list[int], float]] = []  # (prompt ids, answer ids, advantage)
+        groups: list[dict[str, Any]] = []
+        sampled = 0
         rewards_all: list[float] = []
         correct_all: list[bool] = []
         distinct_finals: list[int] = []
-        groups_with_signal = 0
-        for index, record in enumerate(batch):
-            prompt_ids = prompt_id_lists[index]
-            group_rewards: list[float] = []
-            group_answers: list[list[int]] = []
-            finals: set[str] = set()
-            for row in completion_lists[index]:
-                answer_ids = []
-                for token in row:
-                    answer_ids.append(token)
-                    if token == eos_id:
-                        break
-                text = tokenizer.decode(answer_ids, skip_special_tokens=True).strip()
-                reward, correct = reward_of(text, record["answer"], format_reward)
-                group_rewards.append(reward)
-                group_answers.append(answer_ids)
-                correct_all.append(correct)
-                finals.add(extract_final_answer(text).strip().lower() if has_final_marker(text) else "<none>")
-            rewards_all.extend(group_rewards)
-            distinct_finals.append(len(finals))
-            mean = sum(group_rewards) / len(group_rewards)
-            std = (sum((r - mean) ** 2 for r in group_rewards) / len(group_rewards)) ** 0.5
-            if std < 1e-6:
-                continue
-            groups_with_signal += 1
-            for answer_ids, reward in zip(group_answers, group_rewards):
+        limit = max_prompts_per_step if dynamic_sampling else prompts_per_step
+        while sampled < limit:
+            record = records[cursor % len(records)]
+            cursor += 1
+            sampled += 1
+            group = sample_group(record)
+            rewards_all.extend(group["rewards"])
+            correct_all.extend(group["correct"])
+            distinct_finals.append(group["distinct"])
+            if group["std"] >= 1e-6:
+                groups.append(group)
+            if dynamic_sampling and len(groups) >= prompts_per_step:
+                break
+        model.config.use_cache = False
+
+        # ---- 2) and 3) group-relative advantages
+        examples: list[tuple[list[int], list[int], float]] = []  # (prompt ids, answer ids, advantage)
+        for group in groups:
+            for answer_ids, reward in zip(group["answers"], group["rewards"]):
                 if answer_ids:
-                    examples.append((prompt_ids, answer_ids, (reward - mean) / (std + 1e-4)))
+                    examples.append((group["prompt_ids"], answer_ids, (reward - group["mean"]) / (group["std"] + 1e-4)))
+        groups_with_signal = len(groups)
 
         # ---- 4) one policy update
         loss_value = 0.0
@@ -231,7 +235,8 @@ def main() -> None:
             "reward": sum(rewards_all) / len(rewards_all),
             "accuracy": sum(correct_all) / len(correct_all),
             "distinct_finals": sum(distinct_finals) / len(distinct_finals),
-            "groups_with_signal": groups_with_signal / len(batch),
+            "groups_with_signal": groups_with_signal / sampled,
+            "prompts_sampled": sampled,
             "loss": loss_value,
         }
         for key, value in stats.items():
@@ -259,6 +264,8 @@ def main() -> None:
                 "learning_rate": lr,
                 "temperature": temperature,
                 "format_reward": format_reward,
+                "dynamic_sampling": dynamic_sampling,
+                "max_prompts_per_step": max_prompts_per_step,
                 "sft_adapter": str(adapter),
                 "history": history,
             },
