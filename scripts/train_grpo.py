@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""GRPO on top of the SFT LoRA adapter, with an automatic reward.
+
+Each step:
+  1. sample G answers for each of B training questions with the current policy
+  2. score every answer (correct final number, or at least a `Final:` line)
+  3. turn rewards into group-relative advantages  A = (r - mean_group) / (std_group + eps)
+  4. take one gradient step on  -A * mean_token_logprob(answer)
+
+The policy is updated once per sampled batch, so the importance ratio between the
+sampling policy and the updated policy is 1 and the clipped GRPO objective reduces
+to this advantage-weighted log-likelihood. Groups in which every answer gets the
+same reward carry no signal and are skipped.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from finance_lora.config import get_nested, load_yaml
+from finance_lora.formatting import (
+    apply_chat_template,
+    extract_final_answer,
+    has_final_marker,
+    numeric_match,
+    prompt_messages,
+    read_jsonl,
+)
+from finance_lora.modeling import choose_precision, load_causal_lm_with_fallback, load_tokenizer
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train the SFT LoRA adapter further with GRPO.")
+    parser.add_argument("--config", default="configs/grpo_base_4b.yaml")
+    parser.add_argument("--adapter-path", default=None)
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--max-steps", type=int, default=None)
+    return parser.parse_args()
+
+
+def reward_of(sample: str, reference: Any, format_reward: float) -> tuple[float, bool]:
+    """1.0 for a correct final number, a small reward for a well-formed but wrong answer, else 0."""
+    if not has_final_marker(sample):
+        return 0.0, False
+    if numeric_match(extract_final_answer(sample), reference):
+        return 1.0, True
+    return format_reward, False
+
+
+def main() -> None:
+    args = parse_args()
+    config = load_yaml(args.config)
+
+    import torch
+    from peft import PeftModel
+
+    seed = int(get_nested(config, "grpo.seed", 42))
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+    steps = int(args.max_steps or get_nested(config, "grpo.steps", 200))
+    prompts_per_step = int(get_nested(config, "grpo.prompts_per_step", 4))
+    group_size = int(get_nested(config, "grpo.group_size", 8))
+    lr = float(get_nested(config, "grpo.learning_rate", 1e-5))
+    temperature = float(get_nested(config, "grpo.temperature", 1.0))
+    top_p = float(get_nested(config, "grpo.top_p", 1.0))
+    max_new_tokens = int(get_nested(config, "grpo.max_new_tokens", 128))
+    max_prompt_tokens = int(get_nested(config, "grpo.max_prompt_tokens", 1792))
+    format_reward = float(get_nested(config, "grpo.format_reward", 0.1))
+    chunk = int(get_nested(config, "grpo.train_chunk_size", 4))
+    warmup_steps = int(get_nested(config, "grpo.warmup_steps", 10))
+    logging_steps = int(get_nested(config, "grpo.logging_steps", 5))
+    save_steps = int(get_nested(config, "grpo.save_steps", 50))
+    output_dir = Path(args.output_dir or get_nested(config, "grpo.output_dir"))
+    adapter = args.adapter_path or get_nested(config, "grpo.sft_adapter_path")
+
+    trust_remote_code = bool(get_nested(config, "model.trust_remote_code", True))
+    bf16, fp16, torch_dtype = choose_precision(get_nested(config, "model.dtype", "bf16"))
+    model, used_model = load_causal_lm_with_fallback(
+        get_nested(config, "model.primary_name"),
+        get_nested(config, "model.fallback_name"),
+        torch_dtype=torch_dtype,
+        trust_remote_code=trust_remote_code,
+        device_map=None,
+    )
+    tokenizer = load_tokenizer(used_model, trust_remote_code=trust_remote_code)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    model = PeftModel.from_pretrained(model, adapter, is_trainable=True)
+    model.print_trainable_parameters()
+    if bool(get_nested(config, "grpo.gradient_checkpointing", True)):
+        model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+    # Dropout stays off so that the policy that samples is the policy that is updated.
+    model.eval()
+
+    records = read_jsonl(get_nested(config, "data.train_path"))
+    random.shuffle(records)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    autocast_dtype = torch.bfloat16 if bf16 else (torch.float16 if fp16 else None)
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id
+
+    def lr_at(step: int) -> float:
+        if step < warmup_steps:
+            return lr * (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(1, steps - warmup_steps)
+        return lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    history: list[dict[str, Any]] = []
+    window: dict[str, float] = {}
+    cursor = 0
+    for step in range(1, steps + 1):
+        batch = [records[(cursor + i) % len(records)] for i in range(prompts_per_step)]
+        cursor += prompts_per_step
+
+        # ---- 1) sample
+        prompts = [
+            apply_chat_template(tokenizer, prompt_messages(r), add_generation_prompt=True, enable_thinking=False)
+            for r in batch
+        ]
+        tokenizer.padding_side = "left"
+        tokenizer.truncation_side = "left"
+        inputs = tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_prompt_tokens,
+            add_special_tokens=False,
+        ).to(device)
+        model.config.use_cache = True
+        with torch.no_grad():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                num_return_sequences=group_size,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+            )
+        model.config.use_cache = False
+        prompt_width = inputs["input_ids"].shape[-1]
+        completions = output_ids[:, prompt_width:]
+
+        # ---- 2) and 3) rewards and group-relative advantages
+        examples: list[tuple[list[int], list[int], float]] = []  # (prompt ids, answer ids, advantage)
+        rewards_all: list[float] = []
+        correct_all: list[bool] = []
+        distinct_finals: list[int] = []
+        groups_with_signal = 0
+        for index, record in enumerate(batch):
+            prompt_ids = inputs["input_ids"][index][inputs["attention_mask"][index].bool()].tolist()
+            group_rewards: list[float] = []
+            group_answers: list[list[int]] = []
+            finals: set[str] = set()
+            for row in completions[index * group_size : (index + 1) * group_size].tolist():
+                answer_ids = []
+                for token in row:
+                    answer_ids.append(token)
+                    if token == eos_id:
+                        break
+                text = tokenizer.decode(answer_ids, skip_special_tokens=True).strip()
+                reward, correct = reward_of(text, record["answer"], format_reward)
+                group_rewards.append(reward)
+                group_answers.append(answer_ids)
+                correct_all.append(correct)
+                finals.add(extract_final_answer(text).strip().lower() if has_final_marker(text) else "<none>")
+            rewards_all.extend(group_rewards)
+            distinct_finals.append(len(finals))
+            mean = sum(group_rewards) / len(group_rewards)
+            std = (sum((r - mean) ** 2 for r in group_rewards) / len(group_rewards)) ** 0.5
+            if std < 1e-6:
+                continue
+            groups_with_signal += 1
+            for answer_ids, reward in zip(group_answers, group_rewards):
+                if answer_ids:
+                    examples.append((prompt_ids, answer_ids, (reward - mean) / (std + 1e-4)))
+
+        # ---- 4) one policy update
+        loss_value = 0.0
+        if examples:
+            optimizer.zero_grad(set_to_none=True)
+            for start in range(0, len(examples), chunk):
+                part = examples[start : start + chunk]
+                width = max(len(p) + len(a) for p, a, _ in part)
+                input_ids = torch.full((len(part), width), pad_id, dtype=torch.long)
+                attention = torch.zeros((len(part), width), dtype=torch.long)
+                answer_mask = torch.zeros((len(part), width), dtype=torch.bool)
+                for row, (prompt_ids, answer_ids, _) in enumerate(part):
+                    seq = prompt_ids + answer_ids
+                    input_ids[row, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+                    attention[row, : len(seq)] = 1
+                    answer_mask[row, len(prompt_ids) : len(seq)] = True
+                input_ids, attention, answer_mask = input_ids.to(device), attention.to(device), answer_mask.to(device)
+                advantages = torch.tensor([adv for _, _, adv in part], dtype=torch.float32, device=device)
+                with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                    logits = model(input_ids=input_ids, attention_mask=attention).logits
+                logps = torch.log_softmax(logits[:, :-1, :].float(), dim=-1)
+                token_logps = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+                mask = answer_mask[:, 1:]
+                mean_logps = (token_logps * mask).sum(-1) / mask.sum(-1).clamp(min=1)
+                loss = -(advantages * mean_logps).sum() / len(examples)
+                loss.backward()
+                loss_value += float(loss.detach())
+            for group in optimizer.param_groups:
+                group["lr"] = lr_at(step - 1)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            optimizer.step()
+
+        stats = {
+            "reward": sum(rewards_all) / len(rewards_all),
+            "accuracy": sum(correct_all) / len(correct_all),
+            "distinct_finals": sum(distinct_finals) / len(distinct_finals),
+            "groups_with_signal": groups_with_signal / len(batch),
+            "loss": loss_value,
+        }
+        for key, value in stats.items():
+            window[key] = window.get(key, 0.0) + value
+        if step % logging_steps == 0 or step == steps:
+            count = logging_steps if step % logging_steps == 0 else step % logging_steps
+            row = {"step": step, **{key: round(value / count, 4) for key, value in window.items()}}
+            print(row, flush=True)
+            history.append(row)
+            window = {}
+        if step % save_steps == 0 or step == steps:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(output_dir)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(output_dir)
+    tokenizer.save_pretrained(output_dir)
+    (output_dir / "base_model.txt").write_text(used_model + "\n", encoding="utf-8")
+    with (output_dir / "grpo_log.json").open("w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "steps": steps,
+                "prompts_per_step": prompts_per_step,
+                "group_size": group_size,
+                "learning_rate": lr,
+                "temperature": temperature,
+                "format_reward": format_reward,
+                "sft_adapter": str(adapter),
+                "history": history,
+            },
+            handle,
+            indent=2,
+        )
+    print(f"Saved GRPO adapter to {output_dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,10 @@
 #!/bin/bash
-# End-to-end run: data -> base eval -> SFT -> eval -> DPO pairs -> DPO -> eval -> summary.
+# End-to-end run:
+#   data -> base eval -> SFT -> SFT eval -> { GRPO | DPO pairs -> DPO } -> evals -> diversity -> summary
+# GRPO and DPO both start from the same SFT adapter and run side by side on two GPUs.
 # Each stage is skipped when its output already exists, so the script can be re-run.
 #
-#   GPUS="0 1 2" PY=/path/to/python bash scripts/run_pipeline.sh
+#   GPUS="0 1" PY=/path/to/python bash scripts/run_pipeline.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,73 +12,80 @@ PY=${PY:-python}
 read -r -a GPU_LIST <<< "${GPUS:-0}"
 N=${#GPU_LIST[@]}
 GPU_CSV=$(IFS=,; echo "${GPU_LIST[*]}")
+A=${GPU_LIST[0]}
+B=${GPU_LIST[1]:-$A}
 SFT_CFG=${SFT_CFG:-configs/sft_base_4b.yaml}
 DPO_CFG=${DPO_CFG:-configs/dpo_base_4b.yaml}
+GRPO_CFG=${GRPO_CFG:-configs/grpo_base_4b.yaml}
 SFT_OUT=outputs/qwen3-4b-base-sft
 DPO_OUT=outputs/qwen3-4b-base-sft-dpo
+GRPO_OUT=outputs/qwen3-4b-base-sft-grpo
 PAIRS=data/processed/dpo_pairs.jsonl
 EVAL_LIMIT=${EVAL_LIMIT:-0}
 mkdir -p logs reports
 
 stage() { echo; echo "===== $(date '+%F %T') $* ====="; }
+# join <pid...>: wait for background jobs; on one GPU jobs are run one after another instead
+join() { for pid in "$@"; do wait "$pid"; done; }
+bg() { if [ "$N" -gt 1 ]; then "$@" & LAST=$!; else "$@"; LAST=""; fi; }
+
+evaluate() {  # gpu tag kind [adapter]
+  [ -s reports/metrics_$2.json ] && return 0
+  if [ -n "${4:-}" ]; then
+    CUDA_VISIBLE_DEVICES=$1 $PY scripts/evaluate.py --config $SFT_CFG --model-kind $3 \
+      --adapter-path $4 --tag $2 --limit $EVAL_LIMIT > logs/eval_$2.log 2>&1
+  else
+    CUDA_VISIBLE_DEVICES=$1 $PY scripts/evaluate.py --config $SFT_CFG --model-kind $3 \
+      --tag $2 --limit $EVAL_LIMIT > logs/eval_$2.log 2>&1
+  fi
+}
+diversity() {  # gpu tag adapter
+  [ -s reports/diversity_$2.json ] && return 0
+  CUDA_VISIBLE_DEVICES=$1 $PY scripts/measure_diversity.py --config $SFT_CFG \
+    --adapter-path $3 --tag $2 > logs/diversity_$2.log 2>&1
+}
+grpo_line() {  # gpu
+  [ -s $GRPO_OUT/grpo_log.json ] || \
+    CUDA_VISIBLE_DEVICES=$1 $PY scripts/train_grpo.py --config $GRPO_CFG > logs/grpo.log 2>&1
+  evaluate $1 grpo lora $GRPO_OUT
+  diversity $1 grpo $GRPO_OUT
+}
+dpo_line() {  # gpu
+  [ -s $PAIRS ] || \
+    CUDA_VISIBLE_DEVICES=$1 $PY scripts/build_dpo_pairs.py --config $DPO_CFG > logs/pairs.log 2>&1
+  [ -s $DPO_OUT/dpo_log.json ] || \
+    CUDA_VISIBLE_DEVICES=$1 $PY scripts/train_dpo.py --config $DPO_CFG > logs/dpo.log 2>&1
+  evaluate $1 dpo lora $DPO_OUT
+  diversity $1 dpo $DPO_OUT
+}
 
 stage "1. data"
 [ -s data/processed/finance_qa_test.jsonl ] || $PY scripts/prepare_data.py
 
-stage "2. base evaluation"
-if [ ! -s reports/metrics_base.json ]; then
-  CUDA_VISIBLE_DEVICES=${GPU_LIST[0]} $PY scripts/evaluate.py --config $SFT_CFG \
-    --model-kind base --tag base --limit $EVAL_LIMIT > logs/eval_base.log 2>&1 &
-  BASE_EVAL_PID=$!
-fi
-
-stage "3. SFT"
+stage "2. base evaluation, 3. SFT"
 if [ ! -s $SFT_OUT/adapter_model.safetensors ]; then
-  # wait for the base evaluation first when it shares a GPU with training
-  [ -n "${BASE_EVAL_PID:-}" ] && wait $BASE_EVAL_PID && unset BASE_EVAL_PID
+  evaluate $A base base            # finishes before training takes the GPUs
   ACCUM=$(( 8 / N )); [ $ACCUM -lt 1 ] && ACCUM=1
   if [ $N -gt 1 ]; then
     CUDA_VISIBLE_DEVICES=$GPU_CSV $PY -m torch.distributed.run --nproc_per_node $N \
       scripts/train_lora.py --config $SFT_CFG --grad-accum $ACCUM > logs/sft.log 2>&1
   else
-    CUDA_VISIBLE_DEVICES=$GPU_CSV $PY scripts/train_lora.py --config $SFT_CFG > logs/sft.log 2>&1
+    CUDA_VISIBLE_DEVICES=$A $PY scripts/train_lora.py --config $SFT_CFG > logs/sft.log 2>&1
   fi
 fi
-[ -n "${BASE_EVAL_PID:-}" ] && wait $BASE_EVAL_PID
+evaluate $A base base
 
-stage "4. SFT evaluation and 5. DPO pairs"
-if [ ! -s reports/metrics_sft.json ]; then
-  CUDA_VISIBLE_DEVICES=${GPU_LIST[0]} $PY scripts/evaluate.py --config $SFT_CFG \
-    --model-kind lora --adapter-path $SFT_OUT --tag sft --limit $EVAL_LIMIT > logs/eval_sft.log 2>&1 &
-  SFT_EVAL_PID=$!
-fi
-if [ ! -s $PAIRS ]; then
-  if [ $N -gt 1 ]; then
-    PIDS=()
-    for (( i = 1; i < N; i++ )); do
-      CUDA_VISIBLE_DEVICES=${GPU_LIST[$i]} $PY scripts/build_dpo_pairs.py --config $DPO_CFG \
-        --shard $(( i - 1 ))/$(( N - 1 )) > logs/pairs_$i.log 2>&1 &
-      PIDS+=($!)
-    done
-    for pid in "${PIDS[@]}"; do wait $pid; done
-    if [ $N -gt 2 ]; then cat data/processed/dpo_pairs.shard*.jsonl > $PAIRS; fi
-  else
-    [ -n "${SFT_EVAL_PID:-}" ] && wait $SFT_EVAL_PID && unset SFT_EVAL_PID
-    CUDA_VISIBLE_DEVICES=${GPU_LIST[0]} $PY scripts/build_dpo_pairs.py --config $DPO_CFG > logs/pairs.log 2>&1
-  fi
-fi
-[ -n "${SFT_EVAL_PID:-}" ] && wait $SFT_EVAL_PID
-wc -l $PAIRS
+stage "4. SFT evaluation"
+bg evaluate $A sft lora $SFT_OUT; P1=$LAST
+bg diversity $B sft $SFT_OUT; P2=$LAST
+join $P1 $P2
 
-stage "6. DPO"
-[ -s $DPO_OUT/adapter_model.safetensors ] || \
-  CUDA_VISIBLE_DEVICES=${GPU_LIST[0]} $PY scripts/train_dpo.py --config $DPO_CFG > logs/dpo.log 2>&1
+stage "5. GRPO on GPU $A, DPO on GPU $B"
+bg grpo_line $A; P1=$LAST
+bg dpo_line $B; P2=$LAST
+join $P1 $P2
 
-stage "7. DPO evaluation"
-[ -s reports/metrics_dpo.json ] || \
-  CUDA_VISIBLE_DEVICES=${GPU_LIST[0]} $PY scripts/evaluate.py --config $SFT_CFG \
-    --model-kind lora --adapter-path $DPO_OUT --tag dpo --limit $EVAL_LIMIT > logs/eval_dpo.log 2>&1
-
-stage "8. summary"
-$PY scripts/summarize_results.py
+stage "6. summary"
+$PY scripts/summarize_results.py --tags base sft dpo grpo
+for f in reports/diversity_*.json; do cat "$f"; echo; done
 echo PIPELINE_DONE

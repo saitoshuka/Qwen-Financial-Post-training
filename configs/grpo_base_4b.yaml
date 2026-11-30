@@ -1,0 +1,31 @@
+# GRPO stage. Continues the SFT LoRA adapter with an automatic reward
+# (correct final number), sampling answers online from the current policy.
+model:
+  primary_name: Qwen/Qwen3-4B-Base
+  fallback_name: null
+  trust_remote_code: true
+  dtype: bf16
+
+data:
+  train_path: data/processed/finance_qa_train.jsonl
+  val_path: data/processed/finance_qa_val.jsonl
+  test_path: data/processed/finance_qa_test.jsonl
+
+grpo:
+  sft_adapter_path: outputs/qwen3-4b-base-sft
+  output_dir: outputs/qwen3-4b-base-sft-grpo
+  seed: 42
+  steps: 200
+  prompts_per_step: 4
+  group_size: 8
+  learning_rate: 0.00001
+  temperature: 1.0
+  top_p: 1.0
+  max_new_tokens: 128
+  max_prompt_tokens: 1792
+  format_reward: 0.1
+  train_chunk_size: 4
+  warmup_steps: 10
+  logging_steps: 5
+  save_steps: 50
+  gradient_checkpointing: true
