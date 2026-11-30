@@ -96,3 +96,35 @@ def make_training_arguments(**kwargs):
         # transformers >= 5 dropped warmup_ratio; a float warmup_steps below 1 is read as a ratio
         params["warmup_steps"] = float(params.pop("warmup_ratio"))
     return TrainingArguments(**params)
+
+
+def answer_logp_sums(model: Any, input_ids: Any, attention_mask: Any, answer_mask: Any) -> tuple[Any, Any]:
+    """Sum of token log-probabilities over the answer tokens of each row, and the token counts.
+
+    Only the answer positions go through the output layer. Projecting every position onto the
+    vocabulary would need several GB for long financial contexts and is not needed here.
+    """
+    import torch
+
+    causal = model.get_base_model() if hasattr(model, "get_base_model") else model
+    pred_mask = answer_mask[:, 1:]
+    targets = input_ids[:, 1:][pred_mask]
+    if hasattr(causal, "model") and hasattr(causal, "lm_head"):
+        hidden = causal.model(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+        logits = causal.lm_head(hidden[:, :-1][pred_mask])
+    else:  # generic fallback
+        logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1][pred_mask]
+    token_logps = torch.log_softmax(logits.float(), dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    rows = torch.arange(input_ids.size(0), device=input_ids.device).unsqueeze(-1).expand_as(pred_mask)[pred_mask]
+    sums = torch.zeros(input_ids.size(0), device=input_ids.device, dtype=token_logps.dtype).index_add(0, rows, token_logps)
+    return sums, pred_mask.sum(dim=-1)
+
+
+def freeze_dropout(model: Any) -> None:
+    """Keep the model in train mode (needed for gradient checkpointing) with dropout switched off."""
+    import torch
+
+    model.train()
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.eval()

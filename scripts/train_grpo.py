@@ -34,7 +34,13 @@ from finance_lora.formatting import (
     prompt_messages,
     read_jsonl,
 )
-from finance_lora.modeling import choose_precision, load_causal_lm_with_fallback, load_tokenizer
+from finance_lora.modeling import (
+    answer_logp_sums,
+    choose_precision,
+    freeze_dropout,
+    load_causal_lm_with_fallback,
+    load_tokenizer,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -101,7 +107,7 @@ def main() -> None:
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
     # Dropout stays off so that the policy that samples is the policy that is updated.
-    model.eval()
+    freeze_dropout(model)
 
     records = read_jsonl(get_nested(config, "data.train_path"))
     random.shuffle(records)
@@ -140,6 +146,7 @@ def main() -> None:
             add_special_tokens=False,
         ).to(device)
         model.config.use_cache = True
+        torch.cuda.empty_cache()
         with torch.no_grad():
             output_ids = model.generate(
                 **inputs,
@@ -191,6 +198,8 @@ def main() -> None:
 
         # ---- 4) one policy update
         loss_value = 0.0
+        del output_ids, completions
+        torch.cuda.empty_cache()
         if examples:
             optimizer.zero_grad(set_to_none=True)
             for start in range(0, len(examples), chunk):
@@ -207,11 +216,8 @@ def main() -> None:
                 input_ids, attention, answer_mask = input_ids.to(device), attention.to(device), answer_mask.to(device)
                 advantages = torch.tensor([adv for _, _, adv in part], dtype=torch.float32, device=device)
                 with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
-                    logits = model(input_ids=input_ids, attention_mask=attention).logits
-                logps = torch.log_softmax(logits[:, :-1, :].float(), dim=-1)
-                token_logps = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
-                mask = answer_mask[:, 1:]
-                mean_logps = (token_logps * mask).sum(-1) / mask.sum(-1).clamp(min=1)
+                    sums, counts = answer_logp_sums(model, input_ids, attention, answer_mask)
+                mean_logps = sums / counts.clamp(min=1)
                 loss = -(advantages * mean_logps).sum() / len(examples)
                 loss.backward()
                 loss_value += float(loss.detach())

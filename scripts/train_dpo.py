@@ -26,7 +26,12 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from finance_lora.config import get_nested, load_yaml
 from finance_lora.formatting import apply_chat_template, prompt_messages, read_jsonl
-from finance_lora.modeling import choose_precision, load_causal_lm_with_fallback, load_tokenizer
+from finance_lora.modeling import (
+    answer_logp_sums,
+    choose_precision,
+    load_causal_lm_with_fallback,
+    load_tokenizer,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -81,14 +86,8 @@ def make_batch(tokenizer: Any, item: dict[str, list[int]], device: Any) -> dict[
 
 def answer_logps(model: Any, batch: dict[str, Any]) -> Any:
     """Sum of token log-probabilities over the answer part. Returns a tensor [chosen, rejected]."""
-    import torch
-
-    logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
-    logps = torch.log_softmax(logits[:, :-1, :].float(), dim=-1)
-    targets = batch["input_ids"][:, 1:]
-    mask = batch["answer_mask"][:, 1:]
-    token_logps = logps.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-    return (token_logps * mask).sum(dim=-1)
+    sums, _ = answer_logp_sums(model, batch["input_ids"], batch["attention_mask"], batch["answer_mask"])
+    return sums
 
 
 def main() -> None:

@@ -24,7 +24,7 @@ grpo:
   max_new_tokens: 128
   max_prompt_tokens: 1792
   format_reward: 0.1
-  train_chunk_size: 4
+  train_chunk_size: 2
   warmup_steps: 10
   logging_steps: 5
   save_steps: 50
