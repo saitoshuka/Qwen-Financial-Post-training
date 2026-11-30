@@ -92,4 +92,7 @@ def make_training_arguments(**kwargs):
         params["evaluation_strategy"] = params.pop("eval_strategy")
     if "evaluation_strategy" in params and "evaluation_strategy" not in signature.parameters:
         params["eval_strategy"] = params.pop("evaluation_strategy")
+    if "warmup_ratio" in params and "warmup_ratio" not in signature.parameters:
+        # transformers >= 5 dropped warmup_ratio; a float warmup_steps below 1 is read as a ratio
+        params["warmup_steps"] = float(params.pop("warmup_ratio"))
     return TrainingArguments(**params)
