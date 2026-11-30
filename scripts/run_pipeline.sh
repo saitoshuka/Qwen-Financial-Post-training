@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PY=${PY:-python}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 read -r -a GPU_LIST <<< "${GPUS:-0}"
 N=${#GPU_LIST[@]}
 GPU_CSV=$(IFS=,; echo "${GPU_LIST[*]}")
@@ -41,8 +42,9 @@ evaluate() {  # gpu tag kind [adapter]
 }
 diversity() {  # gpu tag adapter
   [ -s reports/diversity_$2.json ] && return 0
+  # auxiliary measurement: a failure here must not stop the main runs
   CUDA_VISIBLE_DEVICES=$1 $PY scripts/measure_diversity.py --config $SFT_CFG \
-    --adapter-path $3 --tag $2 > logs/diversity_$2.log 2>&1
+    --adapter-path $3 --tag $2 > logs/diversity_$2.log 2>&1 || echo "diversity $2 failed, see logs/diversity_$2.log"
 }
 grpo_line() {  # gpu
   [ -s $GRPO_OUT/grpo_log.json ] || \

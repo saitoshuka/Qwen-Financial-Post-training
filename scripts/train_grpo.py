@@ -130,37 +130,39 @@ def main() -> None:
         batch = [records[(cursor + i) % len(records)] for i in range(prompts_per_step)]
         cursor += prompts_per_step
 
-        # ---- 1) sample
-        prompts = [
-            apply_chat_template(tokenizer, prompt_messages(r), add_generation_prompt=True, enable_thinking=False)
-            for r in batch
-        ]
-        tokenizer.padding_side = "left"
+        # ---- 1) sample: one prompt at a time, so a long financial context with
+        # group_size copies never needs more than one prompt's KV cache
         tokenizer.truncation_side = "left"
-        inputs = tokenizer(
-            prompts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max_prompt_tokens,
-            add_special_tokens=False,
-        ).to(device)
         model.config.use_cache = True
         torch.cuda.empty_cache()
-        with torch.no_grad():
-            output_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=temperature,
-                top_p=top_p,
-                num_return_sequences=group_size,
-                pad_token_id=pad_id,
-                eos_token_id=eos_id,
+        prompt_id_lists: list[list[int]] = []
+        completion_lists: list[list[list[int]]] = []
+        for record in batch:
+            prompt = apply_chat_template(
+                tokenizer, prompt_messages(record), add_generation_prompt=True, enable_thinking=False
             )
+            inputs = tokenizer(
+                prompt,
+                return_tensors="pt",
+                truncation=True,
+                max_length=max_prompt_tokens,
+                add_special_tokens=False,
+            ).to(device)
+            with torch.no_grad():
+                output_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    temperature=temperature,
+                    top_p=top_p,
+                    num_return_sequences=group_size,
+                    pad_token_id=pad_id,
+                    eos_token_id=eos_id,
+                )
+            prompt_id_lists.append(inputs["input_ids"][0].tolist())
+            completion_lists.append(output_ids[:, inputs["input_ids"].shape[-1] :].tolist())
+            del output_ids, inputs
         model.config.use_cache = False
-        prompt_width = inputs["input_ids"].shape[-1]
-        completions = output_ids[:, prompt_width:]
 
         # ---- 2) and 3) rewards and group-relative advantages
         examples: list[tuple[list[int], list[int], float]] = []  # (prompt ids, answer ids, advantage)
@@ -169,11 +171,11 @@ def main() -> None:
         distinct_finals: list[int] = []
         groups_with_signal = 0
         for index, record in enumerate(batch):
-            prompt_ids = inputs["input_ids"][index][inputs["attention_mask"][index].bool()].tolist()
+            prompt_ids = prompt_id_lists[index]
             group_rewards: list[float] = []
             group_answers: list[list[int]] = []
             finals: set[str] = set()
-            for row in completions[index * group_size : (index + 1) * group_size].tolist():
+            for row in completion_lists[index]:
                 answer_ids = []
                 for token in row:
                     answer_ids.append(token)
@@ -198,7 +200,6 @@ def main() -> None:
 
         # ---- 4) one policy update
         loss_value = 0.0
-        del output_ids, completions
         torch.cuda.empty_cache()
         if examples:
             optimizer.zero_grad(set_to_none=True)
